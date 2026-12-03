@@ -5,7 +5,7 @@ const fs = require('fs');
 const multer = require('multer');
 const cors = require('cors');
 const { WebSocketServer } = require('ws');
-const { ZipArchive } = require('archiver');
+const archiver = require('archiver');
 
 const app = express();
 const server = http.createServer(app);
@@ -76,6 +76,16 @@ setInterval(() => {
     }
   }
 }, 15000);
+
+// API: Health / Status check
+app.get('/api/status', (req, res) => {
+  res.json({
+    status: 'online',
+    app: 'Kintun API (Node.js)',
+    backend: 'node',
+    time: new Date().toISOString()
+  });
+});
 
 // API: Upload files
 app.post('/api/upload', upload.any(), (req, res) => {
@@ -242,7 +252,7 @@ app.get('/api/download-all/:identifier', (req, res) => {
   const zipName = `Kintun_${transfer.key}.zip`;
   res.attachment(zipName);
 
-  const archive = new ZipArchive({
+  const archive = archiver('zip', {
     zlib: { level: 9 }
   });
 

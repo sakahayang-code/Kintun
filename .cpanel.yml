@@ -2,7 +2,6 @@
 deployment:
   tasks:
     - export SUBDOMAIN_PATH=/home/mulw1713/public_html/kintun.multimediatama.com
-    - /bin/mkdir -p $SUBDOMAIN_PATH
-    - /bin/cp -R * $SUBDOMAIN_PATH/
-    - /bin/cp .htaccess $SUBDOMAIN_PATH/
-    - /bin/chmod -R 775 $SUBDOMAIN_PATH/storage $SUBDOMAIN_PATH/database
+    - /bin/mkdir -p $SUBDOMAIN_PATH/uploads
+    - if [ "$PWD" != "$SUBDOMAIN_PATH" ]; then /bin/cp -f index.html style.css app.js api.php cron.php manifest.json sw.js .htaccess $SUBDOMAIN_PATH/; /bin/cp -rf icons $SUBDOMAIN_PATH/; fi
+    - /bin/chmod 755 $SUBDOMAIN_PATH/uploads 2>/dev/null || true

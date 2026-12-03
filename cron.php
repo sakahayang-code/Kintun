@@ -7,22 +7,31 @@
  * Atau via URL: https://multimediatama.com/kintun/cron.php
  */
 
-$uploadDir = __DIR__ . '/uploads';
+$uploadDirs = [
+    __DIR__ . '/uploads',
+    rtrim(sys_get_temp_dir(), '/\\') . '/kintun-uploads'
+];
 
 function deleteDir($dir) {
     if (!is_dir($dir)) return;
-    $files = array_diff(scandir($dir), ['.', '..']);
-    foreach ($files as $file) {
-        (is_dir("$dir/$file")) ? deleteDir("$dir/$file") : @unlink("$dir/$file");
+    $entries = @scandir($dir);
+    if (is_array($entries)) {
+        $files = array_diff($entries, ['.', '..']);
+        foreach ($files as $file) {
+            (is_dir("$dir/$file")) ? deleteDir("$dir/$file") : @unlink("$dir/$file");
+        }
     }
     @rmdir($dir);
 }
 
 $deletedCount = 0;
-if (is_dir($uploadDir)) {
-    $now = round(microtime(true) * 1000);
-    $nowSec = time();
-    $items = scandir($uploadDir);
+$now = (int) round(microtime(true) * 1000);
+$nowSec = time();
+
+foreach ($uploadDirs as $uploadDir) {
+    if (!is_dir($uploadDir)) continue;
+    $items = @scandir($uploadDir);
+    if (!is_array($items)) continue;
 
     foreach ($items as $item) {
         if ($item === '.' || $item === '..') continue;
@@ -30,7 +39,8 @@ if (is_dir($uploadDir)) {
 
         // Bersihkan alias link_*.txt yang >= 10 menit (600 detik)
         if (is_file($path) && strpos($item, 'link_') === 0) {
-            if (($nowSec - filemtime($path)) >= 600) {
+            $mtime = @filemtime($path);
+            if ($mtime !== false && ($nowSec - $mtime) >= 600) {
                 @unlink($path);
                 $deletedCount++;
             }
@@ -42,14 +52,16 @@ if (is_dir($uploadDir)) {
             $shouldDelete = false;
 
             if (is_file($metaFile)) {
-                $meta = json_decode(file_get_contents($metaFile), true);
-                if ($meta && isset($meta['expiresAt']) && $meta['expiresAt'] <= $now) {
+                $rawMeta = @file_get_contents($metaFile);
+                $meta = $rawMeta !== false ? json_decode($rawMeta, true) : null;
+                if (is_array($meta) && isset($meta['expiresAt']) && $meta['expiresAt'] <= $now) {
                     $shouldDelete = true;
                 }
             }
 
             // Fail-safe jika folder berumur >= 10 menit (600 detik)
-            if (!$shouldDelete && ($nowSec - filemtime($path)) >= 600) {
+            $dirMtime = @filemtime($path);
+            if (!$shouldDelete && $dirMtime !== false && ($nowSec - $dirMtime) >= 600) {
                 $shouldDelete = true;
             }
 

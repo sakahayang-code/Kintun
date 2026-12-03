@@ -1,9 +1,9 @@
-const CACHE_NAME = 'kintun-v1';
+const CACHE_NAME = 'kintun-v2';
 const STATIC_ASSETS = [
   './',
   './index.html',
   './style.css',
-  './app.js',
+  './app.js?v=2',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -38,22 +38,44 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Jangan cache panggilan API atau WebSocket
-  if (url.pathname.includes('/api/') || url.pathname.includes('/ws') || event.request.method !== 'GET') {
+  // Jangan pernah cache panggilan API, PHP endpoint, WebSocket, atau request non-GET
+  if (
+    event.request.method !== 'GET' ||
+    url.origin !== self.location.origin ||
+    url.pathname.includes('/api/') ||
+    url.pathname.endsWith('/api') ||
+    url.pathname.includes('api.php') ||
+    url.pathname.includes('cron.php') ||
+    url.pathname.includes('/ws')
+  ) {
     return;
   }
 
+  const isAppShell =
+    event.request.mode === 'navigate' ||
+    url.pathname.endsWith('/') ||
+    /\.(html|js|css|json)$/i.test(url.pathname);
+
+  if (isAppShell) {
+    // Network-First agar pembaruan kode langsung aktif tanpa tertahan cache lama
+    event.respondWith(
+      fetch(event.request).then((networkResponse) => {
+        if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
+          const responseToCache = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => {
+            cache.put(event.request, responseToCache);
+          });
+        }
+        return networkResponse;
+      }).catch(() => caches.match(event.request))
+    );
+    return;
+  }
+
+  // Cache-First untuk aset statis gambar/ikon
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
       if (cachedResponse) {
-        // Ambil update di background (Stale-While-Revalidate)
-        fetch(event.request).then((networkResponse) => {
-          if (networkResponse && networkResponse.status === 200) {
-            caches.open(CACHE_NAME).then((cache) => {
-              cache.put(event.request, networkResponse);
-            });
-          }
-        }).catch(() => {});
         return cachedResponse;
       }
 

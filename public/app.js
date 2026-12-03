@@ -155,10 +155,14 @@ class SoundEffects {
 }
 const sfx = new SoundEffects();
 
-// Dynamic Base Path & API URL resolution (supports subfolders like /kintun/)
+// Dynamic Base Path & API URL resolution (supports subdomains & subfolders like /kintun/)
+let apiMode = null; // null = unresolved, 'pretty' = api/<endpoint>, 'php' = api.php?route=<endpoint>
+let isPhpBackend = false;
+let apiModePromise = null;
+
 function getBasePath() {
   let pathname = window.location.pathname;
-  if (pathname.includes('.')) {
+  if (/\/[^/]+\.[a-zA-Z0-9]+$/.test(pathname)) {
     pathname = pathname.substring(0, pathname.lastIndexOf('/') + 1);
   }
   if (!pathname.endsWith('/')) {
@@ -167,8 +171,66 @@ function getBasePath() {
   return pathname;
 }
 
+function getPhpDirectApiUrl(endpoint) {
+  return getBasePath() + 'api.php?route=' + endpoint;
+}
+
 function getApiUrl(endpoint) {
+  if (apiMode === 'php') {
+    return getPhpDirectApiUrl(endpoint);
+  }
   return getBasePath() + 'api/' + endpoint;
+}
+
+async function probeApiStatus(url) {
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { 'Accept': 'application/json' }
+    });
+    if (!res.ok) return null;
+    const text = await res.text();
+    const data = JSON.parse(text);
+    if (data && data.status === 'online') {
+      return data;
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function ensureApiMode() {
+  if (apiMode) return apiMode;
+  if (apiModePromise) return apiModePromise;
+
+  apiModePromise = (async () => {
+    if (window.location.protocol === 'file:') {
+      apiMode = 'pretty';
+      return apiMode;
+    }
+
+    // 1. Coba pretty URL (/api/status) — mendukung Node.js & Apache dengan .htaccess
+    const prettyData = await probeApiStatus(getBasePath() + 'api/status');
+    if (prettyData) {
+      apiMode = 'pretty';
+      isPhpBackend = prettyData.backend === 'php' || (typeof prettyData.app === 'string' && prettyData.app.includes('PHP'));
+      return apiMode;
+    }
+
+    // 2. Fallback langsung ke api.php?route=status — tetap berjalan meski .htaccess / mod_rewrite bermasalah
+    const phpData = await probeApiStatus(getPhpDirectApiUrl('status'));
+    if (phpData) {
+      apiMode = 'php';
+      isPhpBackend = true;
+      return apiMode;
+    }
+
+    // 3. Default pretty URL (kompatibel dengan server Node.js versi lama)
+    apiMode = 'pretty';
+    return apiMode;
+  })();
+
+  return apiModePromise;
 }
 
 function getShareUrl(key) {
@@ -212,13 +274,16 @@ function showToast(message, type = 'info') {
   const container = document.getElementById('toastContainer');
   const toast = document.createElement('div');
   toast.className = `toast ${type}`;
-  toast.innerHTML = `<span>${message}</span>`;
+  const span = document.createElement('span');
+  span.textContent = message;
+  toast.appendChild(span);
   container.appendChild(toast);
+  const duration = type === 'error' ? 5500 : 3500;
   setTimeout(() => {
     toast.style.opacity = '0';
     toast.style.transform = 'translateY(10px)';
     setTimeout(() => toast.remove(), 300);
-  }, 3500);
+  }, duration);
 }
 
 // Local Storage Transfer History
@@ -241,6 +306,7 @@ function saveHistoryItem(item) {
 
 // Initialize Application
 document.addEventListener('DOMContentLoaded', () => {
+  ensureApiMode();
   setupLanguage();
   setupNavigation();
   setupAndroidBottomNav();
@@ -503,6 +569,8 @@ function setupDropzone() {
     for (let i = 0; i < files.length; i++) {
       selectedFiles.push(files[i]);
     }
+    fileInput.value = '';
+    folderInput.value = '';
     renderQueue();
   }
 
@@ -580,58 +648,149 @@ function setupDropzone() {
   });
 }
 
+// Helper: Upload FormData via XHR with progress & structured error handling
+function uploadWithXhr(url, formData, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.timeout = 10 * 60 * 1000; // 10 menit timeout untuk file besar
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(e.loaded, e.total);
+      }
+    };
+
+    xhr.onload = () => {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(xhr.responseText);
+      } catch (e) {
+        parsed = null;
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (parsed && parsed.key) {
+          resolve(parsed);
+        } else {
+          const err = new Error((parsed && parsed.error) || 'Respons server tidak valid saat memproses unggahan.');
+          err.status = xhr.status;
+          err.shouldRetryPhp = true;
+          reject(err);
+        }
+      } else {
+        const serverMsg = parsed && parsed.error ? parsed.error : null;
+        const err = new Error(serverMsg || `Unggahan gagal (HTTP ${xhr.status}).`);
+        err.status = xhr.status;
+        // Jika route /api/upload diblokir atau tidak di-rewrite (.htaccess), coba langsung api.php
+        err.shouldRetryPhp = !parsed && (xhr.status === 404 || xhr.status === 405 || xhr.status === 403 || xhr.status === 500);
+        reject(err);
+      }
+    };
+
+    xhr.onerror = () => {
+      const err = new Error(
+        currentLang === 'id'
+          ? 'Gagal terhubung ke server. Periksa koneksi internet Anda.'
+          : 'Unable to reach server. Please check your internet connection.'
+      );
+      err.isNetworkError = true;
+      reject(err);
+    };
+
+    xhr.ontimeout = () => {
+      reject(new Error(
+        currentLang === 'id'
+          ? 'Waktu unggah habis (timeout). Silakan coba lagi.'
+          : 'Upload timed out. Please try again.'
+      ));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error(
+        currentLang === 'id' ? 'Unggahan dibatalkan.' : 'Upload cancelled.'
+      ));
+    };
+
+    xhr.send(formData);
+  });
+}
+
 // Execute File Send Upload
 async function executeSend(files, mode) {
   const btnStartSend = document.getElementById('btnStartSend');
   const uploadProgress = document.getElementById('sendUploadProgress');
   const progressBarFill = document.getElementById('sendProgressBarFill');
   const progressPercent = document.getElementById('sendProgressPercent');
-  const sendSetupView = document.getElementById('sendSetupView');
-  const transferActiveBox = document.getElementById('transferActiveBox');
 
   btnStartSend.disabled = true;
   uploadProgress.classList.remove('hidden');
+  progressBarFill.style.width = '0%';
+  progressPercent.textContent = '0%';
 
-  const formData = new FormData();
-  formData.append('mode', mode);
-  for (let i = 0; i < files.length; i++) {
-    formData.append('files[]', files[i]);
-    formData.append('files', files[i]);
-  }
+  await ensureApiMode();
+
+  const buildFormData = () => {
+    const fd = new FormData();
+    fd.append('mode', mode);
+    for (let i = 0; i < files.length; i++) {
+      fd.append('files[]', files[i]);
+    }
+    return fd;
+  };
+
+  const onProgress = (loaded, total) => {
+    const percent = Math.round((loaded / total) * 100);
+    progressBarFill.style.width = percent + '%';
+    if (percent >= 100) {
+      progressPercent.textContent = currentLang === 'id'
+        ? `100% (${formatBytes(loaded)} / ${formatBytes(total)}) • Memproses...`
+        : `100% (${formatBytes(loaded)} / ${formatBytes(total)}) • Processing...`;
+    } else {
+      progressPercent.textContent = `${percent}% (${formatBytes(loaded)} / ${formatBytes(total)})`;
+    }
+  };
 
   try {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', getApiUrl('upload'), true);
-
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) {
-        const percent = Math.round((e.loaded / e.total) * 100);
-        progressBarFill.style.width = percent + '%';
-        progressPercent.textContent = `${percent}% (${formatBytes(e.loaded)} / ${formatBytes(e.total)})`;
-      }
-    };
-
-    xhr.onload = function() {
-      if (xhr.status === 200) {
-        const response = JSON.parse(xhr.responseText);
-        sfx.success();
-        showToast(i18n[currentLang].uploadSuccess, 'success');
-        displayActiveKey(response);
+    let response;
+    try {
+      response = await uploadWithXhr(getApiUrl('upload'), buildFormData(), onProgress);
+    } catch (primaryErr) {
+      if (apiMode !== 'php' && primaryErr.shouldRetryPhp && window.location.protocol !== 'file:') {
+        console.warn('Primary /api/upload failed, retrying directly via api.php:', primaryErr.message);
+        progressBarFill.style.width = '0%';
+        progressPercent.textContent = '0%';
+        response = await uploadWithXhr(getPhpDirectApiUrl('upload'), buildFormData(), onProgress);
+        apiMode = 'php';
+        isPhpBackend = true;
       } else {
-        throw new Error('Upload gagal dengan status: ' + xhr.status);
+        throw primaryErr;
       }
-    };
+    }
 
-    xhr.onerror = function() {
-      // Fallback: If running purely client-side without backend server
-      console.warn('Backend server not reachable, using client-side fallback store');
-      fallbackClientSend(files, mode);
-    };
-
-    xhr.send(formData);
+    sfx.success();
+    showToast(i18n[currentLang].uploadSuccess, 'success');
+    displayActiveKey(response);
   } catch (err) {
-    console.warn('Network upload exception, falling back to local simulation:', err);
-    fallbackClientSend(files, mode);
+    console.error('Upload error:', err);
+
+    // Fallback offline hanya jika dijalankan langsung dari file:// tanpa server
+    if (window.location.protocol === 'file:' && err && err.isNetworkError) {
+      console.warn('Running via file:// protocol, using client-side fallback store');
+      fallbackClientSend(files, mode);
+      return;
+    }
+
+    // Kembalikan UI agar tidak diam/macet di 100% dan tampilkan pesan error
+    btnStartSend.disabled = false;
+    progressBarFill.style.width = '0%';
+    progressPercent.textContent = '0%';
+    uploadProgress.classList.add('hidden');
+    sfx.playTone(220, 'square', 0.2);
+    const errorMsg = (err && err.message)
+      ? err.message
+      : (currentLang === 'id' ? 'Gagal mengunggah berkas ke server.' : 'Failed to upload files to server.');
+    showToast(errorMsg, 'error');
   }
 }
 
@@ -679,6 +838,31 @@ function fallbackClientSend(files, mode) {
   }, 600);
 }
 
+// Clipboard helper with fallback for HTTP contexts
+function copyTextToClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      ta.remove();
+    });
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch (e) {}
+  ta.remove();
+  return Promise.resolve();
+}
+
 // Display Active Key and QR Code
 function displayActiveKey(transfer) {
   activeTransferKey = transfer.key;
@@ -689,6 +873,12 @@ function displayActiveKey(transfer) {
   const shareLinkInput = document.getElementById('shareLinkInput');
   const qrWrapper = document.getElementById('qrCodeWrapper');
   const peerStatusPill = document.getElementById('peerStatusPill');
+
+  // Reset peer status pill for new transfer
+  peerStatusPill.className = 'peer-status-pill';
+  peerStatusPill.style.background = '';
+  peerStatusPill.style.color = '';
+  peerStatusPill.innerHTML = `<div class="radar-spinner"></div><span data-i18n="waitingReceiver">${i18n[currentLang].waitingReceiver}</span>`;
 
   sendSetupView.classList.add('hidden');
   transferActiveBox.classList.remove('hidden');
@@ -759,24 +949,29 @@ function displayActiveKey(transfer) {
   // Setup Copy Actions
   document.getElementById('btnCopyKey').onclick = () => {
     sfx.click();
-    navigator.clipboard.writeText(transfer.key);
+    copyTextToClipboard(transfer.key);
     showToast(i18n[currentLang].copiedSuccess, 'success');
   };
 
   document.getElementById('btnCopyLink').onclick = () => {
     sfx.click();
-    navigator.clipboard.writeText(shareUrl);
+    copyTextToClipboard(shareUrl);
     showToast(i18n[currentLang].copiedSuccess, 'success');
   };
 
   document.getElementById('btnSendMore').onclick = () => {
     sfx.click();
+    activeTransferKey = null;
     if (activeCountdownInterval) clearInterval(activeCountdownInterval);
-    if (activeWs) activeWs.close();
+    if (activeWs) {
+      try { activeWs.close(); } catch (e) {}
+      activeWs = null;
+    }
     selectedFiles = [];
     document.getElementById('fileInput').value = '';
     document.getElementById('folderInput').value = '';
     document.getElementById('sendProgressBarFill').style.width = '0%';
+    document.getElementById('sendProgressPercent').textContent = '0%';
     document.getElementById('sendUploadProgress').classList.add('hidden');
     document.getElementById('fileQueueSection').classList.add('hidden');
     document.getElementById('btnStartSend').disabled = true;
@@ -787,28 +982,37 @@ function displayActiveKey(transfer) {
 
 // WebSocket Sender Listener & Polling Fallback
 function connectSenderWs(key) {
-  try {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}${getBasePath()}ws`;
-    activeWs = new WebSocket(wsUrl);
+  if (activeWs) {
+    try { activeWs.close(); } catch (e) {}
+    activeWs = null;
+  }
 
-    activeWs.onopen = () => {
-      activeWs.send(JSON.stringify({ type: 'subscribe', key, role: 'sender' }));
-    };
+  if (!isPhpBackend && window.location.protocol !== 'file:') {
+    try {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}${getBasePath()}ws`;
+      activeWs = new WebSocket(wsUrl);
 
-    activeWs.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        const pill = document.getElementById('peerStatusPill');
-        if (msg.type === 'receiver_connected') {
-          pill.className = 'peer-status-pill connected';
-          pill.innerHTML = `<span>${i18n[currentLang].receiverConnected}</span>`;
-          sfx.success();
-        }
-      } catch (err) {}
-    };
-  } catch (e) {
-    console.log('WS not available, using BroadcastChannel & Polling');
+      activeWs.onopen = () => {
+        activeWs.send(JSON.stringify({ type: 'subscribe', key, role: 'sender' }));
+      };
+
+      activeWs.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          const pill = document.getElementById('peerStatusPill');
+          if (msg.type === 'receiver_connected') {
+            pill.className = 'peer-status-pill connected';
+            pill.innerHTML = `<span>${i18n[currentLang].receiverConnected}</span>`;
+            sfx.success();
+          }
+        } catch (err) {}
+      };
+
+      activeWs.onerror = () => {};
+    } catch (e) {
+      console.log('WS not available, using BroadcastChannel & Polling');
+    }
   }
 
   // Polling fallback for PHP / Apache shared hosting
@@ -818,7 +1022,7 @@ function connectSenderWs(key) {
       return;
     }
     try {
-      const res = await fetch(getApiUrl('transfer/' + encodeURIComponent(key)));
+      const res = await fetch(getApiUrl('transfer/' + encodeURIComponent(key)), { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (data.downloadCount > 0) {
@@ -885,12 +1089,37 @@ async function executeReceive(key) {
   const t = i18n[currentLang];
   let transferData = null;
 
+  await ensureApiMode();
+
+  const fetchTransfer = async (url) => {
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers: { 'Accept': 'application/json' }
+    });
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch (e) {
+      parsed = null;
+    }
+    return { ok: res.ok, status: res.status, parsed };
+  };
+
   try {
-    const res = await fetch(getApiUrl('transfer/' + encodeURIComponent(key)));
-    if (res.ok) {
-      transferData = await res.json();
+    let result = await fetchTransfer(getApiUrl('transfer/' + encodeURIComponent(key)));
+    if (!result.parsed && apiMode !== 'php' && window.location.protocol !== 'file:') {
+      const phpResult = await fetchTransfer(getPhpDirectApiUrl('transfer/' + encodeURIComponent(key)));
+      if (phpResult.parsed) {
+        apiMode = 'php';
+        isPhpBackend = true;
+        result = phpResult;
+      }
+    }
+    if (result.ok && result.parsed && result.parsed.key) {
+      transferData = result.parsed;
     } else {
-      throw new Error('Not found on server');
+      throw new Error((result.parsed && result.parsed.error) || 'Not found on server');
     }
   } catch (err) {
     // Check client fallback store
